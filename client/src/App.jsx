@@ -19,6 +19,27 @@ import { getSyncDraft, saveSyncDraft, saveIndexedDBDraft, loadIndexedDBDraft, cl
 
 const API_BASE = '/api';
 
+// Automatically attach JWT bearer token to all outgoing API requests
+axios.interceptors.request.use((config) => {
+  const token = localStorage.getItem('cookscape_auth_token');
+  if (token) {
+    config.headers.Authorization = `Bearer ${token}`;
+  }
+  return config;
+});
+
+// Automatically handle expired sessions and unauthorized responses
+axios.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    if (error.response && error.response.status === 401) {
+      localStorage.removeItem('cookscape_auth_token');
+      localStorage.removeItem('cookscape_active_user');
+    }
+    return Promise.reject(error);
+  }
+);
+
 const fallbackVariants = [
   {
     id: 'var-ll-elite',
@@ -187,10 +208,15 @@ export default function App() {
   const initialDraft = useMemo(() => getSyncDraft(), []);
   const [draftBannerDismissed, setDraftBannerDismissed] = useState(false);
 
-  // Authentication State
+  // Authentication State (Requires both stored user profile AND cryptographic JWT token)
   const [activeUser, setActiveUser] = useState(() => {
     try {
+      const token = localStorage.getItem('cookscape_auth_token');
       const saved = localStorage.getItem('cookscape_active_user');
+      if (!token) {
+        localStorage.removeItem('cookscape_active_user');
+        return null;
+      }
       return saved ? JSON.parse(saved) : null;
     } catch (e) {
       return null;
@@ -516,6 +542,8 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    localStorage.removeItem('cookscape_auth_token');
+    localStorage.removeItem('cookscape_active_user');
     setActiveUser(null);
     setRepInfo(DEFAULT_REP_INFO);
   };

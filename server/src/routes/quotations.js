@@ -8,6 +8,7 @@ const PythonPptxEngine = require('../services/pythonPptxEngine');
 const PdfEngine = require('../services/pdfEngine');
 const { convertPptxToPdf } = require('../services/pptToPdf');
 const dbService = require('../services/db');
+const { authenticateToken, requireAdmin } = require('../middleware/auth');
 const { resolveMasterTemplatePath } = require('../services/templateResolver');
 
 // Ensure uploads directories exist
@@ -36,28 +37,33 @@ const upload = multer({
 
 const pdfEngine = new PdfEngine();
 
-// GET /api/quotations - List quotation history (scoped by role & user)
-router.get('/', async (req, res) => {
+// GET /api/quotations - List quotation history (Protected: Scoped by verified token)
+router.get('/', authenticateToken, async (req, res) => {
   try {
-    const { userId, role } = req.query;
-    const quotations = await dbService.getQuotations({ userId, role });
+    const callerRole = (req.user.role || '').toLowerCase();
+    let queryScope = {};
+
+    if (callerRole === 'admin') {
+      const { userId, role } = req.query;
+      queryScope = { userId, role: role || 'admin' };
+    } else if (callerRole === 'bh') {
+      queryScope = { userId: req.user.id, role: 'bh' };
+    } else {
+      queryScope = { userId: req.user.id, role: callerRole };
+    }
+
+    const quotations = await dbService.getQuotations(queryScope);
     res.json({ success: true, count: quotations.length, data: quotations });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
   }
 });
 
-// DELETE /api/quotations/:id - Delete quotation & physical files (Admin only)
-router.delete('/:id', async (req, res) => {
+// DELETE /api/quotations/:id - Delete quotation & physical files (Protected: Admin only)
+router.delete('/:id', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
-    const { role } = req.query;
-
-    if (role && role !== 'admin') {
-      return res.status(403).json({ success: false, error: 'Only administrators have permission to delete quotations.' });
-    }
-
-    const allQuotes = await dbService.getQuotations({ role: 'admin' });
+    const allQuotes = await dbService.getQuotations({ role: 'admin', userId: req.user.id });
     const target = allQuotes.find(q => q.id === id);
 
     if (!target) {
@@ -241,7 +247,7 @@ router.get('/download/:filename', async (req, res) => {
 });
 
 // POST /api/generate-quote
-router.post('/generate-quote', upload.any(), async (req, res) => {
+router.post('/generate-quote', authenticateToken, upload.any(), async (req, res) => {
   try {
     let body = req.body;
 

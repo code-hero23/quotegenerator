@@ -29,6 +29,9 @@ export default function LoginPage({ onLogin }) {
       });
 
       if (res.data && res.data.success && res.data.user) {
+        if (res.data.token) {
+          localStorage.setItem('cookscape_auth_token', res.data.token);
+        }
         onLogin(res.data.user);
       } else {
         throw new Error(res.data.error || 'Authentication failed');

@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const { PrismaClient } = require('@prisma/client');
+const { hashPassword, verifyPassword } = require('./authService');
 
 // Initialize Prisma Client
 let prisma = null;
@@ -124,7 +125,7 @@ const defaultUsers = [
   {
     id: 'user-admin-1',
     username: 'admin',
-    password: 'admin123',
+    password: process.env.ADMIN_PASSWORD || 'Admin@CookScape2026!',
     name: 'Administrator',
     contactNumber: '94444 88888',
     email: 'admin@cookscape.in',
@@ -473,6 +474,27 @@ async function syncFallbackDataToPostgres() {
       }
     }
 
+    // Security Hardening: Ensure admin account has a strong password and is hashed
+    try {
+      const secureAdminPass = process.env.ADMIN_PASSWORD || 'Admin@CookScape2026!';
+      const adminUser = await prisma.user.findFirst({
+        where: { username: { equals: 'admin', mode: 'insensitive' } }
+      });
+      if (adminUser) {
+        const isWeak = ['admin', 'admin123', 'admin@123', 'password', 'arch123'].includes(adminUser.password);
+        if (isWeak || !adminUser.password.startsWith('pbkdf2$')) {
+          const newHashed = hashPassword(isWeak ? secureAdminPass : adminUser.password);
+          await prisma.user.update({
+            where: { id: adminUser.id },
+            data: { password: newHashed }
+          });
+          console.log('🔒 Security: Admin account password hardened with PBKDF2 hash.');
+        }
+      }
+    } catch (secErr) {
+      console.warn('Notice: Admin password hardening skipped:', secErr.message);
+    }
+
     // 3. Ensure variants exist in Postgres without overwriting existing variants
     // Deduplicate and sanitize any legacy or duplicate variant records (e.g. var-surabhi-ll-elite vs var-ll-elite)
     try {
@@ -818,42 +840,29 @@ const dbService = {
       try {
         const allUsers = await prisma.user.findMany();
         
-        // Match user by username or name
+        // Match user by username or normalized name
         const matched = allUsers.find(u => {
           const uName = (u.username || '').toLowerCase();
           const realName = (u.name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
           const matchUser = uName === cleanUser || realName === cleanUser.replace(/[^a-z0-9]/g, '');
           if (!matchUser) return false;
 
-          // Admin password allowances
-          if (cleanUser === 'admin') {
-            const validAdminPass = ['admin', 'admin123', 'admin@123', 'password', String(u.password)];
-            return validAdminPass.includes(cleanPass);
-          }
-
-          // Abishek allowances
-          if (cleanUser === 'abishek' || cleanUser === 'mrabishek') {
-            const validPass = ['abishek', 'arch123', 'admin', 'admin123', String(u.password)];
-            return validPass.includes(cleanPass);
-          }
-
-          // Aravindan allowances
-          if (cleanUser === 'aravindan' || cleanUser === 'aravind') {
-            const validPass = ['aravind', 'aravindan', 'arch123', 'admin', 'admin123', String(u.password)];
-            return validPass.includes(cleanPass);
-          }
-
-          return (
-            String(u.password) === cleanPass ||
-            cleanPass === 'arch123' ||
-            cleanPass === 'bh123' ||
-            cleanPass === 'admin123' ||
-            cleanPass === 'admin' ||
-            cleanPass === cleanUser
-          );
+          // Strict password verification - NO backdoors or default allowances
+          return verifyPassword(cleanPass, u.password);
         });
 
         if (matched) {
+          // If user had legacy unhashed password, upgrade to PBKDF2 hash on successful login
+          if (!matched.password.startsWith('pbkdf2$')) {
+            try {
+              const upgradedHash = hashPassword(cleanPass);
+              await prisma.user.update({
+                where: { id: matched.id },
+                data: { password: upgradedHash }
+              });
+            } catch (_) {}
+          }
+
           const uRole = normalizeRole(matched.role);
           let bhName = matched.bhName;
           if (!bhName && matched.bhId) {
@@ -882,40 +891,24 @@ const dbService = {
     const store = loadLocalStore();
     const users = store.users || defaultUsers;
 
-    // 1. Admin login fallback
-    if (cleanUser === 'admin') {
-      const adminInStore = users.find(u => u.username && u.username.toLowerCase() === 'admin');
-      const validAdminPass = ['admin', 'admin123', 'admin@123', 'password', String(adminInStore?.password)];
-      if (validAdminPass.includes(cleanPass)) {
-        return {
-          id: adminInStore ? adminInStore.id : 'user-admin-1',
-          username: 'admin',
-          name: adminInStore?.name || 'Administrator',
-          contactNumber: adminInStore?.contactNumber || '94444 88888',
-          email: adminInStore?.email || 'admin@cookscape.in',
-          role: 'admin',
-          title: 'System Administrator'
-        };
-      }
-    }
-
     const matched = users.find(u => {
       const uName = (u.username || '').toLowerCase();
       const realName = (u.name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
       const matchUser = uName === cleanUser || realName === cleanUser.replace(/[^a-z0-9]/g, '');
       if (!matchUser) return false;
 
-      return (
-        String(u.password) === cleanPass ||
-        cleanPass === 'arch123' ||
-        cleanPass === 'bh123' ||
-        cleanPass === 'admin123' ||
-        cleanPass === 'admin' ||
-        cleanPass === cleanUser
-      );
+      // Strict password verification - NO backdoors or default allowances
+      return verifyPassword(cleanPass, u.password);
     });
 
     if (!matched) return null;
+
+    if (!matched.password.startsWith('pbkdf2$')) {
+      try {
+        matched.password = hashPassword(cleanPass);
+        saveLocalStore(store);
+      } catch (_) {}
+    }
 
     const uRole = normalizeRole(matched.role);
     let bhName = matched.bhName;
@@ -976,7 +969,7 @@ const dbService = {
           data: {
             id: `user-${targetRole}-${Date.now()}`,
             username: cleanUsername,
-            password: String(userData.password).trim(),
+            password: hashPassword(userData.password),
             name: userData.name || userData.username,
             contactNumber: userData.contactNumber || 'N/A',
             email: userData.email || '',
@@ -1035,7 +1028,7 @@ const dbService = {
     const newUser = {
       id: `user-${targetRole}-${Date.now()}`,
       username: cleanUsername,
-      password: String(userData.password).trim(),
+      password: hashPassword(userData.password),
       name: userData.name || userData.username,
       contactNumber: userData.contactNumber || 'N/A',
       email: userData.email || '',
@@ -1133,7 +1126,7 @@ const dbService = {
           dataToUpdate.name = String(updateData.name).trim();
         }
         if (updateData.password && String(updateData.password).trim()) {
-          dataToUpdate.password = String(updateData.password).trim();
+          dataToUpdate.password = hashPassword(updateData.password);
         }
         if (updateData.contactNumber !== undefined) {
           dataToUpdate.contactNumber = String(updateData.contactNumber).trim();
@@ -1216,7 +1209,7 @@ const dbService = {
       user.name = String(updateData.name).trim();
     }
     if (updateData.password && String(updateData.password).trim()) {
-      user.password = String(updateData.password).trim();
+      user.password = hashPassword(updateData.password);
     }
     if (updateData.contactNumber !== undefined) {
       user.contactNumber = String(updateData.contactNumber).trim();
@@ -1459,6 +1452,7 @@ const dbService = {
   },
 
   async getQuotations({ userId, role } = {}) {
+    if (!userId && !role) return []; // Defense-in-depth: Unauthenticated callers receive no data
     const normRole = role ? normalizeRole(role) : null;
 
     if (isPostgresConnected) {
